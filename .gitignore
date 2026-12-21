@@ -10,3 +10,15 @@ __pycache__/
 *.bin
 *.log
 *.zip
+
+# Large raw telemetry remains local; tracked indexes retain hashes and counts.
+/bench/runs/**/telemetry.jsonl.gz
+
+# Generated local pipeline benchmark evidence; summaries remain tracked.
+/bench/runs/pipeline-linux-first/
+/bench/runs/pipeline-qnx-first/
+/bench/runs/upstream-matched-laptop/
+/bench/runs/ac-qemu72-upstream-pilot/
+/bench/runs/ac-qemu72-upstream-full/
+/bench/runs/ac-qemu72-feature-full/
+/bench/runs/ac-qemu72-feature-verified-full/

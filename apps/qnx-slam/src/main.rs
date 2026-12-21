@@ -5,11 +5,13 @@
 //! TUM trajectory, records end-to-end frame timing, and optionally emits JSON
 //! telemetry for the host-side Rerun bridge.
 
+mod output;
+mod prefetch;
 mod rt;
 mod telemetry;
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -113,6 +115,18 @@ struct Args {
     /// drop frames more than one period late instead of processing them
     #[argh(switch)]
     drop_late: bool,
+
+    /// prepared-image queue capacity; 0 preserves sequential preparation
+    #[argh(option, default = "0")]
+    prefetch: usize,
+
+    /// write evidence and telemetry outside the processing thread
+    #[argh(switch)]
+    async_output: bool,
+
+    /// bounded telemetry queue capacity in frame batches
+    #[argh(option, default = "8")]
+    telemetry_capacity: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +136,7 @@ struct SensorYaml {
     distortion_coefficients: [f64; 4],
 }
 
+#[derive(Clone)]
 struct Frame {
     timestamp_ns: u64,
     path: PathBuf,
@@ -185,19 +200,52 @@ fn finite(pose: &Pose3d) -> bool {
         && pose.translation.z.is_finite()
 }
 
-fn write_pose(out: &mut impl Write, timestamp_ns: u64, pose_world_to_cam: &Pose3d) -> Result<()> {
+fn pose_values(pose_world_to_cam: &Pose3d) -> Option<[f64; 7]> {
     let world_from_cam = telemetry::camera_to_world(pose_world_to_cam);
     if !finite(&world_from_cam) {
-        return Ok(());
+        return None;
     }
     let t = world_from_cam.translation;
     let [qx, qy, qz, qw] = telemetry::quat_xyzw(&world_from_cam);
-    writeln!(
-        out,
-        "{timestamp_ns} {:.9} {:.9} {:.9} {qx:.9} {qy:.9} {qz:.9} {qw:.9}",
-        t.x, t.y, t.z
+    Some([t.x, t.y, t.z, qx, qy, qz, qw])
+}
+
+struct Prepared {
+    image: Image<u8, 1>,
+    decode_ms: f64,
+    preparation_ms: f64,
+}
+
+fn prepare(frame: &Frame, size: ImageSize, scale: f64, blank: bool) -> Result<Prepared> {
+    let started = Instant::now();
+    let decoded = image::open(&frame.path)
+        .with_context(|| format!("open {}", frame.path.display()))?
+        .to_luma8();
+    let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let img = if blank {
+        GrayImage::from_pixel(size.width as u32, size.height as u32, Luma([0]))
+    } else if (scale - 1.0).abs() > f64::EPSILON {
+        image::imageops::resize(
+            &decoded,
+            size.width as u32,
+            size.height as u32,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
+    let image = Image::<u8, 1>::from_size_slice(
+        ImageSize {
+            width: img.width() as usize,
+            height: img.height() as usize,
+        },
+        img.as_raw(),
     )?;
-    Ok(())
+    Ok(Prepared {
+        image,
+        decode_ms,
+        preparation_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -213,6 +261,56 @@ fn status_str(status: TrackingStatus) -> &'static str {
         TrackingStatus::Tracked => "Tracked",
         TrackingStatus::KeyframeAccepted => "KeyframeAccepted",
         TrackingStatus::Skipped => "Skipped",
+    }
+}
+
+#[cfg(test)]
+mod preparation_tests {
+    use super::*;
+    #[test]
+    fn buffered_images_match_sequential_pixels_and_preserve_error_order() {
+        let root = std::env::temp_dir().join(format!("qnx-prepare-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("frame.png");
+        GrayImage::from_fn(8, 8, |x, y| Luma([(x * 17 + y * 3) as u8]))
+            .save(&path)
+            .unwrap();
+        let frame = Frame {
+            timestamp_ns: 123,
+            path,
+        };
+        let missing = Frame {
+            timestamp_ns: 124,
+            path: root.join("missing.png"),
+        };
+        let size = ImageSize {
+            width: 4,
+            height: 4,
+        };
+        let cases = vec![
+            (frame.clone(), false),
+            (missing, false),
+            (frame.clone(), true),
+        ];
+        let stream = prefetch::Prefetch::start(cases, 2, move |(frame, blank)| {
+            (frame.timestamp_ns, prepare(&frame, size, 0.5, blank))
+        })
+        .unwrap();
+        let ((stamp, normal), _, _) = stream.next().unwrap();
+        assert_eq!(stamp, 123);
+        assert_eq!(
+            normal.unwrap().image.as_slice(),
+            prepare(&frame, size, 0.5, false).unwrap().image.as_slice()
+        );
+        let ((stamp, error), _, _) = stream.next().unwrap();
+        assert_eq!(stamp, 124);
+        assert!(error.is_err());
+        let ((stamp, blank), _, _) = stream.next().unwrap();
+        assert_eq!(stamp, 123);
+        assert_eq!(blank.unwrap().image.as_slice(), &[0; 16]);
+        drop(stream);
+        std::fs::remove_file(frame.path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }
 
@@ -236,6 +334,12 @@ fn main() -> Result<()> {
         args.delay_ms.is_finite() && args.delay_ms >= 0.0,
         "--delay-ms must be finite and non-negative"
     );
+    anyhow::ensure!(args.prefetch <= 64, "--prefetch must be 0..64");
+    anyhow::ensure!(
+        (1..=64).contains(&args.telemetry_capacity),
+        "--telemetry-capacity must be 1..64"
+    );
+    anyhow::ensure!(args.keypoints > 0, "--keypoints must be positive");
 
     if args.mlockall {
         match rt::lock_memory() {
@@ -269,6 +373,10 @@ fn main() -> Result<()> {
         camera.cy,
         size.width,
         size.height,
+    );
+    anyhow::ensure!(
+        size.width > 0 && size.height > 0,
+        "scaled image must be nonempty"
     );
 
     let start = args.start_frame.min(frames.len());
@@ -309,9 +417,31 @@ fn main() -> Result<()> {
     }
     let mut system = SlamSystem::build(config, SensorRig::mono(camera, size))?;
 
+    let prepared = if args.prefetch > 0 {
+        let input: Vec<_> = frames.iter().cloned().enumerate().collect();
+        let scale = args.scale;
+        let blank_every = args.blank_every;
+        Some(prefetch::Prefetch::start(
+            input,
+            args.prefetch,
+            move |(idx, frame)| {
+                let blank = blank_every > 0 && idx > 0 && idx % blank_every == 0;
+                (idx, prepare(&frame, size, scale, blank))
+            },
+        )?)
+    } else {
+        None
+    };
+    let startup_ms = prepared.as_ref().map_or(0.0, |p| p.startup_ms);
+    eprintln!(
+        "pipeline: prefetch={} startup_preparation_ms={startup_ms:.3} async_output={} telemetry_capacity={}",
+        args.prefetch, args.async_output, args.telemetry_capacity
+    );
+
     let mut tel = if args.telemetry {
-        let mut telemetry_out = telemetry::Telemetry::new(std::io::stdout());
-        telemetry_out.send(&telemetry::Event::Rig {
+        let mut telemetry_out =
+            telemetry::Delivery::new(args.async_output, args.telemetry_capacity)?;
+        telemetry_out.send(telemetry::Event::Rig {
             fx: rig.0,
             fy: rig.1,
             cx: rig.2,
@@ -324,11 +454,10 @@ fn main() -> Result<()> {
         None
     };
 
-    let mut traj = BufWriter::new(File::create(&args.trajectory_out)?);
-    let mut latency = BufWriter::new(File::create(&args.latency_out)?);
-    writeln!(
-        latency,
-        "frame,timestamp_ns,scheduled_ms,decode_ms,process_ms,work_ms,lateness_ms,status"
+    let mut evidence = output::Output::new(
+        output::Files::open(&args.trajectory_out, &args.latency_out)?,
+        args.async_output,
+        frames.len(),
     )?;
 
     let run_start = Instant::now();
@@ -340,6 +469,7 @@ fn main() -> Result<()> {
     let mut dropped = 0usize;
     let mut errors = 0usize;
     let mut decode_errors = 0usize;
+    let mut input_underruns = 0usize;
 
     for (idx, frame) in frames.iter().enumerate() {
         let scheduled = if pace == Pace::Timestamps {
@@ -367,30 +497,32 @@ fn main() -> Result<()> {
         } else {
             0.0
         };
+        let mut record = output::Record {
+            frame: start + idx,
+            timestamp_ns: frame.timestamp_ns,
+            scheduled_ms,
+            decode_ms: 0.0,
+            process_ms: 0.0,
+            work_ms: 0.0,
+            lateness_ms: lateness_before_ms,
+            status: "Skipped",
+            preparation_ms: 0.0,
+            input_wait_ms: 0.0,
+            input_underrun: false,
+            pose: None,
+        };
 
         if args.drop_late && has_schedule && lateness_before_ms > period_ms {
             dropped += 1;
-            writeln!(
-                latency,
-                "{},{},{:.3},0,0,0,{:.3},DroppedLate",
-                start + idx,
-                frame.timestamp_ns,
-                scheduled_ms,
-                lateness_before_ms
-            )?;
+            record.status = "DroppedLate";
+            evidence.write(record)?;
             continue;
         }
 
         if args.drop_every > 0 && idx > 0 && idx % args.drop_every == 0 {
             dropped += 1;
-            writeln!(
-                latency,
-                "{},{},{:.3},0,0,0,{:.3},Dropped",
-                start + idx,
-                frame.timestamp_ns,
-                scheduled_ms,
-                lateness_before_ms
-            )?;
+            record.status = "Dropped";
+            evidence.write(record)?;
             continue;
         }
 
@@ -398,12 +530,26 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_secs_f64(args.delay_ms / 1000.0));
         }
 
-        let decode_start = Instant::now();
-        let decoded = match image::open(&frame.path)
-            .map(|decoded| decoded.to_luma8())
-            .with_context(|| format!("open {}", frame.path.display()))
-        {
-            Ok(decoded) => decoded,
+        let blank = args.blank_every > 0 && idx > 0 && idx % args.blank_every == 0;
+        let input = if let Some(prefetched) = prepared.as_ref() {
+            loop {
+                let ((prepared_idx, result), underrun, wait_ms) = prefetched.next()?;
+                record.input_underrun |= underrun;
+                record.input_wait_ms += wait_ms;
+                if prepared_idx < idx {
+                    continue;
+                } // dropped frames need no estimator call
+                anyhow::ensure!(prepared_idx == idx, "prefetch frame order mismatch");
+                break result;
+            }
+        } else {
+            prepare(frame, size, args.scale, blank)
+        };
+        if record.input_underrun {
+            input_underruns += 1;
+        }
+        let prepared_image = match input {
+            Ok(image) => image,
             Err(err) => {
                 decode_errors += 1;
                 errors += 1;
@@ -417,43 +563,23 @@ fn main() -> Result<()> {
                     0.0
                 };
                 lateness_times.push(lateness_ms);
-                eprintln!("frame {}: decode {}: {err}", start + idx, frame.path.display());
-                writeln!(
-                    latency,
-                    "{},{},{:.3},0,0,0,{:.3},DecodeError",
+                eprintln!(
+                    "frame {}: decode {}: {err}",
                     start + idx,
-                    frame.timestamp_ns,
-                    scheduled_ms,
-                    lateness_ms
-                )?;
+                    frame.path.display()
+                );
+                record.status = "DecodeError";
+                record.lateness_ms = lateness_ms;
+                evidence.write(record)?;
                 continue;
             }
         };
-        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
-
-        let blank = args.blank_every > 0 && idx > 0 && idx % args.blank_every == 0;
-        let img = if blank {
-            GrayImage::from_pixel(size.width as u32, size.height as u32, Luma([0]))
-        } else if (args.scale - 1.0).abs() > f64::EPSILON {
-            image::imageops::resize(
-                &decoded,
-                size.width as u32,
-                size.height as u32,
-                image::imageops::FilterType::Triangle,
-            )
-        } else {
-            decoded
-        };
-        let image = Image::<u8, 1>::from_size_slice(
-            ImageSize {
-                width: img.width() as usize,
-                height: img.height() as usize,
-            },
-            img.as_raw(),
-        )?;
+        let decode_ms = prepared_image.decode_ms;
+        record.decode_ms = decode_ms;
+        record.preparation_ms = prepared_image.preparation_ms;
 
         let process_start = Instant::now();
-        let result = system.process_image(frame.timestamp_ns as f64 * 1e-9, &image);
+        let result = system.process_image(frame.timestamp_ns as f64 * 1e-9, &prepared_image.image);
         let process_ms = process_start.elapsed().as_secs_f64() * 1000.0;
         if process_ms > period_ms {
             proc_misses += 1;
@@ -462,7 +588,7 @@ fn main() -> Result<()> {
         match result {
             Ok(result) => {
                 if result.status != TrackingStatus::Skipped {
-                    write_pose(&mut traj, frame.timestamp_ns, &result.pose_world_to_cam)?;
+                    record.pose = pose_values(&result.pose_world_to_cam);
                 }
 
                 let output_time = Instant::now();
@@ -487,8 +613,9 @@ fn main() -> Result<()> {
 
                 let world = telemetry::camera_to_world(&result.pose_world_to_cam);
                 if let Some(t) = tel.as_mut() {
+                    let mut events = Vec::with_capacity(3);
                     if finite(&world) {
-                        t.send(&telemetry::Event::Frame {
+                        events.push(telemetry::Event::Frame {
                             i: start + idx,
                             ts: frame.timestamp_ns,
                             p: [
@@ -506,9 +633,9 @@ fn main() -> Result<()> {
                     }
                     if args.telemetry_keypoints {
                         let keypoints = system.frontend_observation().keypoints_xy.clone();
-                        t.send(&telemetry::Event::Keypoints {
+                        events.push(telemetry::Event::Keypoints {
                             i: start + idx,
-                            xy: &keypoints,
+                            xy: keypoints,
                         });
                     }
                     if args.telemetry_map && result.status == TrackingStatus::KeyframeAccepted {
@@ -522,25 +649,19 @@ fn main() -> Result<()> {
                                 ]
                             }));
                         });
-                        t.send(&telemetry::Event::Map {
+                        events.push(telemetry::Event::Map {
                             i: start + idx,
                             pts,
                         });
                     }
+                    t.send_batch(events);
                 }
 
-                writeln!(
-                    latency,
-                    "{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:?}",
-                    start + idx,
-                    frame.timestamp_ns,
-                    scheduled_ms,
-                    decode_ms,
-                    process_ms,
-                    work_ms,
-                    lateness_ms,
-                    result.status
-                )?;
+                record.process_ms = process_ms;
+                record.work_ms = work_ms;
+                record.lateness_ms = lateness_ms;
+                record.status = status_str(result.status);
+                evidence.write(record)?;
             }
             Err(err) => {
                 errors += 1;
@@ -559,24 +680,19 @@ fn main() -> Result<()> {
                     0.0
                 };
                 lateness_times.push(lateness_ms);
-                writeln!(
-                    latency,
-                    "{},{},{:.3},{:.3},{:.3},{:.3},{:.3},error",
-                    start + idx,
-                    frame.timestamp_ns,
-                    scheduled_ms,
-                    decode_ms,
-                    process_ms,
-                    work_ms,
-                    lateness_ms
-                )?;
+                record.process_ms = process_ms;
+                record.work_ms = work_ms;
+                record.lateness_ms = lateness_ms;
+                record.status = "error";
+                evidence.write(record)?;
                 eprintln!("frame {}: {err}", start + idx);
             }
         }
     }
 
-    traj.flush()?;
-    latency.flush()?;
+    drop(prepared); // cancel unneeded preparation before draining outputs
+    evidence.finish()?;
+    eprintln!("pipeline: input_underruns={input_underruns} startup_preparation_ms={startup_ms:.3}");
 
     work_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     process_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -608,7 +724,7 @@ fn main() -> Result<()> {
     );
 
     if let Some(t) = tel.as_mut() {
-        t.send(&telemetry::Event::Summary {
+        t.send(telemetry::Event::Summary {
             frames: attempted,
             errors,
             decode_errors,
@@ -629,6 +745,13 @@ fn main() -> Result<()> {
     } else {
         println!("{summary}");
     }
+    if let Some(t) = tel {
+        t.finish();
+    }
+    anyhow::ensure!(
+        errors == 0,
+        "{errors} input/processing errors; benchmark failed"
+    );
 
     Ok(())
 }

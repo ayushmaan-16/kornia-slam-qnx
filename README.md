@@ -20,6 +20,12 @@ QNX Global Hackathon 2026
 
 ## Demo
 
+An opt-in bounded preparation/output pipeline is available on this branch.
+See [buffered replay architecture and comparison instructions](docs/buffered-pipeline.md).
+Use `--prefetch 4 --async-output`; sequential preparation and inline output
+remain the default comparison mode. This is recorded-image read-ahead, not a
+live-camera latency guarantee.
+
 ![Rerun telemetry from the QNX run](docs/img/rerun-demo.jpg)
 
 Live Rerun view of the QNX run: map points, camera trajectory, the current
